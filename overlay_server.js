@@ -1512,12 +1512,29 @@ function readBody(req) {
   });
 }
 
+const CONTROL_KEY = String(process.env.CONTROL_KEY || '');
+function controlOk(req, url) {
+  if (!CONTROL_KEY) return true;
+  const g = String(req.headers['x-control-key'] || url.searchParams.get('key') || '');
+  if (g.length !== CONTROL_KEY.length) return false;
+  try { return require('crypto').timingSafeEqual(Buffer.from(g), Buffer.from(CONTROL_KEY)); } catch { return false; }
+}
+console.log('[security] CONTROL_KEY ' + (CONTROL_KEY ? '設定済み(書き込み保護ON)' : '未設定(書き込み保護OFF)'));
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-control-key');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+
+  // 操作キー (CONTROL_KEY): 設定時のみ、ドックからの書き込み(POST)にキーを要求する。
+  // ギフト受信(/api/overlay/gift)は外部ブリッジから来るため対象外。未設定なら従来どおり。
+  if (req.method === 'POST' && url.pathname.startsWith('/api/') && url.pathname !== '/api/overlay/gift' && !controlOk(req, url)) {
+    res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: '操作キーが違います' }));
+    return;
+  }
 
   if ((url.pathname === '/dock' || url.pathname === '/') && req.method === 'GET') {
     const html = fs.readFileSync(path.join(ROOT, 'overlay_dock.html'), 'utf8');
