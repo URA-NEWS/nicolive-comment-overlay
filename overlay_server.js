@@ -1329,8 +1329,11 @@ const TC_LIVE_CHECK_INTERVAL_MS = 20000; // 配信中かどうかのチェック
 function twitcastingAuthHeaders() {
   if (!TWITCASTING_CLIENT_ID || !TWITCASTING_CLIENT_SECRET) return null;
   const token = Buffer.from(`${TWITCASTING_CLIENT_ID}:${TWITCASTING_CLIENT_SECRET}`).toString('base64');
+  // コメント取得はユーザーのアクセストークン(Bearer)が無いと空配列になるため、連携済みならそちらを使う
+  const ut = config.twitcastingUserToken;
+  const useUser = ut && (!config.twitcastingUserTokenExpires || Date.now() < config.twitcastingUserTokenExpires);
   return {
-    'Authorization': `Basic ${token}`,
+    'Authorization': useUser ? `Bearer ${ut}` : `Basic ${token}`,
     'X-Api-Version': '2.0',
     'Accept': 'application/json',
     // ブラウザを偽装したUser-Agentだと、サーバー(Render/米国)から叩いたときだけcomments APIが
@@ -1471,9 +1474,15 @@ async function pollTwitCastingComments() {
     // 常に空配列が返る(all_countはあるのにcomments:[])。sortパラメータ自体を付けないのが正解で、その場合
     // 常に「新しい順(id降順)」で返る。slice_idを付けると「そのidより新しいコメント」が同じく新しい順で返る。
     // コメント本文は日本国外のサーバーからだと空で返るため、既定ではOBSのドック(日本のPC)に取らせる(/api/twitcas/job)。
-    if (!TWITCASTING_RELAY_URL) return;
     const isBaseline = twitcastingSliceId === null;
-    const cd = await twitcastingRelayComments(twitcastingMovieId, isBaseline ? null : twitcastingSliceId);
+    let cd = null;
+    if (config.twitcastingUserToken) {
+      cd = await twitcastingDirectComments(twitcastingMovieId, isBaseline ? null : twitcastingSliceId);
+    } else if (TWITCASTING_RELAY_URL) {
+      cd = await twitcastingRelayComments(twitcastingMovieId, isBaseline ? null : twitcastingSliceId);
+    } else {
+      return;
+    }
     if (!cd) return; // 中継Function呼び出し自体が失敗。次回のポーリングに任せる
     processTwitcastingComments(cd, isBaseline);
   } catch (e) {
@@ -1525,6 +1534,7 @@ function processTwitcastingComments(cd, isBaseline) {
   }
 }
 let twitcastingBrowserLogged = false;
+let twitcastingOauthState = null;
 setInterval(pollTwitCastingComments, 6000);
 
 // サポーター数(ふわっち/Kickのフォロワー数に相当する表示枠)は配信中かどうかに関わらず一定間隔で取得
@@ -1633,6 +1643,35 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname.startsWith('/api/') && url.pathname !== '/api/overlay/gift' && !controlOk(req, url)) {
     res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ error: '操作キーが違います' }));
+    return;
+  }
+
+  // ---- ツイキャス ユーザー連携(OAuth Authorization Code) ----
+  // ツイキャスのアプリ設定の Callback URL を <このサーバー>/twitcas/callback にしておくこと。
+  if (url.pathname === '/twitcas/login' && req.method === 'GET') {
+    if (!TWITCASTING_CLIENT_ID) { res.writeHead(500); res.end('TWITCASTING_CLIENT_ID未設定'); return; }
+    twitcastingOauthState = require('crypto').randomBytes(16).toString('hex');
+    const au = `https://apiv2.twitcasting.tv/oauth2/authorize?client_id=${encodeURIComponent(TWITCASTING_CLIENT_ID)}&response_type=code&state=${twitcastingOauthState}`;
+    res.writeHead(302, { Location: au }); res.end(); return;
+  }
+  if (url.pathname === '/twitcas/callback' && req.method === 'GET') {
+    const code = url.searchParams.get('code'); const st = url.searchParams.get('state');
+    const page = (msg) => { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(`<meta charset="utf-8"><body style="font:20px sans-serif;background:#111;color:#fff;padding:40px">${msg}</body>`); };
+    if (!code || !st || st !== twitcastingOauthState) { page('連携に失敗しました(期限切れ)。もう一度 /twitcas/login を開いてください。'); return; }
+    twitcastingOauthState = null;
+    try {
+      const redirect = `https://${req.headers.host}/twitcas/callback`;
+      const body = new URLSearchParams({ code, grant_type: 'authorization_code', client_id: TWITCASTING_CLIENT_ID, client_secret: TWITCASTING_CLIENT_SECRET, redirect_uri: redirect });
+      const r = await fetch('https://apiv2.twitcasting.tv/oauth2/access_token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.access_token) { console.error('[TwitCasting] トークン取得失敗', r.status, JSON.stringify(j).slice(0, 200)); page('連携に失敗しました。'); return; }
+      config.twitcastingUserToken = j.access_token;
+      config.twitcastingUserTokenExpires = j.expires_in ? Date.now() + Number(j.expires_in) * 1000 : null;
+      saveConfig(config);
+      twitcastingSliceId = null;
+      console.log('[TwitCasting] ユーザー連携完了。コメント取得にアクセストークンを使用');
+      page('ツイキャス連携が完了しました。このページは閉じてOKです。');
+    } catch (e) { console.error('[TwitCasting] 連携エラー', e.message); page('連携に失敗しました。'); }
     return;
   }
 
