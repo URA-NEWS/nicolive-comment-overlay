@@ -1380,7 +1380,7 @@ async function twitcastingRelayComments(movieId, sliceId) {
 }
 
 async function twitcastingRelayViaFunction(movieId, sliceId) {
-  if (!TWITCASTING_RELAY_URL || !TWITCASTING_RELAY_KEY) {
+  if (!TWITCASTING_RELAY_URL) {
     if (!twitcastingWarnedNoRelay) {
       console.error('[TwitCasting] TWITCASTING_RELAY_URL/KEY未設定のため中継できません(コメントは空のままになります)');
       twitcastingWarnedNoRelay = true;
@@ -1395,6 +1395,8 @@ async function twitcastingRelayViaFunction(movieId, sliceId) {
       headers: {
         'x-region': 'ap-northeast-1',
         'X-Relay-Key': TWITCASTING_RELAY_KEY,
+        // Render中継(relay/twitcas_relay.js)は認証情報を持たないので、こちらから渡す
+        'Authorization': (twitcastingAuthHeaders() || {}).Authorization || '',
         'Accept': 'application/json',
       },
     });
