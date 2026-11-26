@@ -1348,7 +1348,38 @@ let twitcastingLoggedRawComments = false; // コメントAPIの実レスポン�
 // x-region: ap-northeast-1 を指定して呼ぶことで、Edge Function自体を東京リージョンで実行させる
 // (Supabaseの「Regional Invocations」機能。指定しないと呼び出し元=Render/米国に一番近いリージョンで
 // 実行されてしまい、意味が無くなるので必須)。
+// 中継が使えない/失敗した場合は、Renderから直接コメントAPIを叩く
+async function twitcastingDirectComments(movieId, sliceId) {
+  const headers = twitcastingAuthHeaders();
+  if (!headers) return null;
+  const params = new URLSearchParams({ limit: '50' });
+  if (sliceId) params.set('slice_id', String(sliceId));
+  try {
+    const res = await fetch(`https://apiv2.twitcasting.tv/movies/${encodeURIComponent(movieId)}/comments?${params.toString()}`, { headers });
+    const text = await res.text();
+    if (!res.ok) {
+      if (!twitcastingDirectWarned) { console.error('[TwitCasting] 直接取得 HTTP', res.status, text.slice(0, 300)); twitcastingDirectWarned = true; }
+      return null;
+    }
+    if (twitcastingDirectWarned || !twitcastingDirectOkLogged) { console.log('[TwitCasting] コメント直接取得OK'); twitcastingDirectOkLogged = true; twitcastingDirectWarned = false; }
+    return JSON.parse(text);
+  } catch (e) {
+    if (!twitcastingDirectWarned) { console.error('[TwitCasting] 直接取得エラー:', e.message); twitcastingDirectWarned = true; }
+    return null;
+  }
+}
+let twitcastingDirectWarned = false;
+let twitcastingDirectOkLogged = false;
+
 async function twitcastingRelayComments(movieId, sliceId) {
+  if (process.env.TWITCASTING_DIRECT !== '0') {
+    const direct = await twitcastingDirectComments(movieId, sliceId);
+    if (direct) return direct;
+  }
+  return twitcastingRelayViaFunction(movieId, sliceId);
+}
+
+async function twitcastingRelayViaFunction(movieId, sliceId) {
   if (!TWITCASTING_RELAY_URL || !TWITCASTING_RELAY_KEY) {
     if (!twitcastingWarnedNoRelay) {
       console.error('[TwitCasting] TWITCASTING_RELAY_URL/KEY未設定のため中継できません(コメントは空のままになります)');
