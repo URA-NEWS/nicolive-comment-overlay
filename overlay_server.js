@@ -1470,9 +1470,19 @@ async function pollTwitCastingComments() {
     // 実APIの実測挙動(curlで直接確認済み): sortパラメータに'new-to-old'/'old-to-new'のような値を渡すと
     // 常に空配列が返る(all_countはあるのにcomments:[])。sortパラメータ自体を付けないのが正解で、その場合
     // 常に「新しい順(id降順)」で返る。slice_idを付けると「そのidより新しいコメント」が同じく新しい順で返る。
+    // コメント本文は日本国外のサーバーからだと空で返るため、既定ではOBSのドック(日本のPC)に取らせる(/api/twitcas/job)。
+    if (!TWITCASTING_RELAY_URL) return;
     const isBaseline = twitcastingSliceId === null;
     const cd = await twitcastingRelayComments(twitcastingMovieId, isBaseline ? null : twitcastingSliceId);
     if (!cd) return; // 中継Function呼び出し自体が失敗。次回のポーリングに任せる
+    processTwitcastingComments(cd, isBaseline);
+  } catch (e) {
+    console.error('[TwitCastingポーリング エラー]', e.message);
+  }
+}
+
+function processTwitcastingComments(cd, isBaseline) {
+  try {
     if (!twitcastingLoggedRawComments) {
       twitcastingLoggedRawComments = true;
       console.log('[TwitCasting] comments API 生レスポンス(中継Function経由・初回のみログ出力):', JSON.stringify(cd).slice(0, 1500));
@@ -1511,9 +1521,10 @@ async function pollTwitCastingComments() {
     console.log(`[TwitCasting] 新着コメント${comments.length}件取得`);
     if (newestId) twitcastingSliceId = newestId;
   } catch (e) {
-    console.error('[TwitCastingポーリング エラー]', e.message);
+    console.error('[TwitCasting コメント処理エラー]', e.message);
   }
 }
+let twitcastingBrowserLogged = false;
 setInterval(pollTwitCastingComments, 6000);
 
 // サポーター数(ふわっち/Kickのフォロワー数に相当する表示枠)は配信中かどうかに関わらず一定間隔で取得
@@ -1622,6 +1633,39 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname.startsWith('/api/') && url.pathname !== '/api/overlay/gift' && !controlOk(req, url)) {
     res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ error: '操作キーが違います' }));
+    return;
+  }
+
+  // ---- ツイキャス: ドック(OBS=日本のPC)経由コメント取得 ----
+  // コメント本文APIは日本国外のサーバーからだと空配列が返るため、ドックにapiv2を直接叩かせ
+  // (ツイキャスAPIはCORS許可済み)、生レスポンスを返してもらう。どちらもPOSTなので
+  // CONTROL_KEY必須(上のガード)。キー未設定時は認証情報を渡さない。
+  if (url.pathname === '/api/twitcas/job' && req.method === 'POST') {
+    const headers = twitcastingAuthHeaders();
+    const active = !!(CONTROL_KEY && headers && twitcastingMovieId && !fetchPaused.twitcas && config.twitcastingUser);
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(active ? {
+      active: true, movieId: String(twitcastingMovieId),
+      sliceId: twitcastingSliceId == null ? null : String(twitcastingSliceId),
+      auth: headers.Authorization,
+    } : { active: false }));
+    return;
+  }
+  if (url.pathname === '/api/twitcas/result' && req.method === 'POST') {
+    const j = await readBody(req);
+    let ok = false;
+    try {
+      const sliceNow = twitcastingSliceId == null ? null : String(twitcastingSliceId);
+      const sliceUsed = j.sliceId == null ? null : String(j.sliceId);
+      // 複数のドックが同時に動いていても、slice_idが進んだ後の古い結果は捨てる=重複防止
+      if (twitcastingMovieId && String(j.movieId) === String(twitcastingMovieId) && sliceUsed === sliceNow && j.data && Array.isArray(j.data.comments)) {
+        if (!twitcastingBrowserLogged) { twitcastingBrowserLogged = true; console.log('[TwitCasting] ドック経由のコメント取得を開始'); }
+        processTwitcastingComments(j.data, sliceNow === null);
+        ok = true;
+      }
+    } catch (e) {}
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok }));
     return;
   }
 

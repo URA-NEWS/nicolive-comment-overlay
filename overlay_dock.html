@@ -2473,5 +2473,27 @@
   loadGiftLog();
   setInterval(loadGiftLog, 10000);
 </script>
+<script>
+/* ツイキャスのコメント取得: ツイキャスのコメントAPIは日本国外のサーバーからだと空で返るため、
+   OBSのドック(=配信しているPC、日本)から直接取得してサーバーへ渡す。どのPCでもドックを開いていれば動く。 */
+(function(){
+  var busy=false;
+  async function tick(){
+    if(busy)return;busy=true;
+    try{
+      var jr=await fetch('/api/twitcas/job',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+      if(!jr.ok)return;
+      var job=await jr.json();
+      if(!job.active)return;
+      var q='limit=50'+(job.sliceId?'&slice_id='+encodeURIComponent(job.sliceId):'');
+      var r=await fetch('https://apiv2.twitcasting.tv/movies/'+encodeURIComponent(job.movieId)+'/comments?'+q,{headers:{'Authorization':job.auth,'X-Api-Version':'2.0','Accept':'application/json'}});
+      if(!r.ok)return;
+      var data=await r.json();
+      await fetch('/api/twitcas/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({movieId:job.movieId,sliceId:job.sliceId,data:data})});
+    }catch(e){}finally{busy=false;}
+  }
+  setInterval(tick,5000);setTimeout(tick,1500);
+})();
+</script>
 </body>
 </html>
