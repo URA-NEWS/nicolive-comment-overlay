@@ -1073,6 +1073,55 @@ async function getKickChatroomId(slug) {
   return null;
 }
 
+// ---- Kick Pusherキー自動取得 ----
+// Kickは予告なくPusherのapp keyを変更する(2026-10に32cbd69e...→34bf7a0f...へ変更され、旧キーは4001で拒否)。
+// kick.com本体と同じく接続ごとに realtime/connection へ問い合わせ、失敗時は予備キーで接続する。
+const KICK_PUSHER_FALLBACK = {
+  appKey: process.env.KICK_PUSHER_APP_KEY || '34bf7a0ff419a2a775b9',
+  cluster: process.env.KICK_PUSHER_CLUSTER || 'us2',
+};
+let kickPusherCache = null; // { appKey, cluster, at }
+function getKickPusherCreds() {
+  if (kickPusherCache && Date.now() - kickPusherCache.at < 5 * 60 * 1000) return Promise.resolve(kickPusherCache);
+  return new Promise((resolve) => {
+    const done = (creds, src) => {
+      kickPusherCache = { ...creds, at: Date.now() };
+      console.log(`[Kick] Pusherキー(${src}): ${creds.appKey} / ${creds.cluster}`);
+      resolve(kickPusherCache);
+    };
+    try {
+      const body = JSON.stringify({ providers: ['pusher'] });
+      const req = require('https').request({
+        hostname: 'web.kick.com', path: '/api/v1/realtime/connection', method: 'POST',
+        headers: {
+          'Content-Type': 'application/json', 'Accept': 'application/json',
+          'Content-Length': Buffer.byteLength(body),
+          'Origin': 'https://kick.com', 'Referer': 'https://kick.com/',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+        },
+        timeout: 8000,
+      }, (res) => {
+        let d = '';
+        res.on('data', (c) => { d += c; });
+        res.on('end', () => {
+          try {
+            const j = JSON.parse(d);
+            const src = j.data || j;
+            const appKey = src.app_key || src.appKey || src.key;
+            const cluster = src.cluster || 'us2';
+            if (/^[a-f0-9]{10,40}$/i.test(appKey || '') && /^[a-z0-9-]{1,20}$/i.test(cluster)) return done({ appKey, cluster }, '自動取得');
+          } catch {}
+          console.log(`[Kick] realtime/connection 応答を解釈できず(HTTP ${res.statusCode})。予備キーを使用`);
+          done(KICK_PUSHER_FALLBACK, '予備');
+        });
+      });
+      req.on('timeout', () => req.destroy(new Error('timeout')));
+      req.on('error', (e) => { console.log('[Kick] realtime/connection 取得失敗:', e.message); done(KICK_PUSHER_FALLBACK, '予備'); });
+      req.end(body);
+    } catch (e) { done(KICK_PUSHER_FALLBACK, '予備'); }
+  });
+}
+
 async function connectKickChat(slug) {
   if (fetchPaused.kick) return;
   if (!slug && !config.kickChatroomId) return;
@@ -1096,9 +1145,11 @@ async function connectKickChat(slug) {
   // ---- 依存ゼロWebSocketクライアント(tls直接続) ----
   const tls = require('tls');
   const wsCrypto = require('crypto');
-  const PUSHER_APP_KEY = '32cbd69e4b950bf97679';
-  const HOST = 'ws-us2.pusher.com';
-  const PATH = `/app/${PUSHER_APP_KEY}?protocol=7&client=js&version=7.4.0&flash=false`;
+  const creds = await getKickPusherCreds();
+  if (fetchPaused.kick) return;
+  const PUSHER_APP_KEY = creds.appKey;
+  const HOST = `ws-${creds.cluster}.pusher.com`;
+  const PATH = `/app/${PUSHER_APP_KEY}?protocol=7&client=js&version=8.4.0&flash=false`;
 
   console.log(`[Kick] Pusher接続中... chatroom: ${chatroomId}`);
 
@@ -1169,6 +1220,11 @@ async function connectKickChat(slug) {
         pingInterval = setInterval(() => {
           try { wsSendText(JSON.stringify({ event: 'pusher:ping', data: {} })); } catch {}
         }, 20000);
+      } else if (msg.event === 'pusher:error') {
+        const d = typeof msg.data === 'string' ? (() => { try { return JSON.parse(msg.data); } catch { return {}; } })() : (msg.data || {});
+        console.error(`[Kick] Pusherエラー ${d.code || '?'}: ${d.message || ''}`);
+        // 4001(キー無効)等なら次回接続時にキーを取り直す
+        if (d.code >= 4000 && d.code < 4100) kickPusherCache = null;
       } else if (msg.event === 'pusher_internal:subscription_succeeded') {
         console.log('[Kick] チャンネル購読完了。コメント受信待機中');
       } else if (msg.event === 'pusher:ping') {
