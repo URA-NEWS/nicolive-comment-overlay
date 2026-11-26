@@ -1258,7 +1258,15 @@
       el.style.color = PLATFORM_COLORS[c.platform];
     }
 
-    let fontSize = MIN_FONT + Math.floor(Math.random() * (MAX_FONT - MIN_FONT + 1));
+    // 文字の大小にメリハリ: 短いコメントは大きく、長いコメントは小さく(3段階+少しの揺らぎ)。
+    // ギフト・フォロワーは最大サイズ。たまに(12%)短文を特大にして目立たせる。
+    const len = String(c.text || '').length;
+    let fontSize;
+    if (c.isItem || c.isFollower) fontSize = 76;
+    else if (len <= 6) fontSize = Math.random() < 0.12 ? 88 : 70;
+    else if (len <= 18) fontSize = 48;
+    else fontSize = 34;
+    fontSize += Math.floor(Math.random() * 7) - 3; // ±3pxだけ揺らす
     if (c.isItem) fontSize += ITEM_FONT_BONUS;
     el.style.fontSize = fontSize + 'px';
 
