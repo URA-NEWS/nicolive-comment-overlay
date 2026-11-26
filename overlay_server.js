@@ -1355,7 +1355,7 @@ let twitcastingLoggedRawComments = false; // コメントAPIの実レスポン�
 async function twitcastingDirectComments(movieId, sliceId) {
   const headers = twitcastingAuthHeaders();
   if (!headers) return null;
-  const params = new URLSearchParams({ limit: '50' });
+  const params = new URLSearchParams({ limit: '10' });
   if (sliceId) params.set('slice_id', String(sliceId));
   try {
     const res = await fetch(`https://apiv2.twitcasting.tv/movies/${encodeURIComponent(movieId)}/comments?${params.toString()}`, { headers });
@@ -1462,16 +1462,6 @@ async function pollTwitCastingComments() {
       }
       if (String(movie.id) !== String(twitcastingMovieId)) {
         console.log(`[TwitCasting] 配信検知: movieId=${movie.id} protected=${movie.is_protected} live=${movie.is_live} comment_count=${movie.comment_count} user=${d.broadcaster && d.broadcaster.screen_id}`);
-        // 診断: 取得条件を変えてコメントAPIを1回だけ叩き、件数をログに出す
-        (async () => {
-          for (const q of ['limit=10', 'offset=0&limit=10', 'limit=10&slice_id=1']) {
-            try {
-              const rr = await fetch(`https://apiv2.twitcasting.tv/movies/${movie.id}/comments?${q}`, { headers: twitcastingAuthHeaders() });
-              const tx = await rr.text();
-              console.log(`[TwitCasting診断] ${q} auth=${(twitcastingAuthHeaders()||{}).Authorization?.split(' ')[0]} HTTP ${rr.status} ${tx.slice(0, 200)}`);
-            } catch (e) { console.log('[TwitCasting診断] err', e.message); }
-          }
-        })();
         twitcastingMovieId = movie.id;
         twitcastingSliceId = null; // 新しい配信なのでコメント取得の起点をリセット
       }

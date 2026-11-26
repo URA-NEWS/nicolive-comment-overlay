@@ -11,7 +11,7 @@ http.createServer(async (req, res) => {
   const auth = req.headers['authorization'] || '';
   if (!/^\d+$/.test(movieId)) return send(400, { error: 'movieId required' });
   if (!/^Basic [A-Za-z0-9+/=]+$/.test(auth)) return send(401, { error: 'auth required' });
-  const params = new URLSearchParams({ limit: '50' });
+  const params = new URLSearchParams({ limit: '10' });
   const sliceId = url.searchParams.get('slice_id');
   if (sliceId && /^\d+$/.test(sliceId)) params.set('slice_id', sliceId);
   try {

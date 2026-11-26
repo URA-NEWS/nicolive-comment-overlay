@@ -2485,7 +2485,7 @@
       if(!jr.ok)return;
       var job=await jr.json();
       if(!job.active)return;
-      var q='limit=50'+(job.sliceId?'&slice_id='+encodeURIComponent(job.sliceId):'');
+      var q='limit=10'+(job.sliceId?'&slice_id='+encodeURIComponent(job.sliceId):'');
       var r=await fetch('https://apiv2.twitcasting.tv/movies/'+encodeURIComponent(job.movieId)+'/comments?'+q,{headers:{'Authorization':job.auth,'X-Api-Version':'2.0','Accept':'application/json'}});
       if(!r.ok)return;
       var data=await r.json();
