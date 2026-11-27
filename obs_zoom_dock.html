@@ -511,11 +511,14 @@ function tfFor(r, c){
 function sendTf(tf, c){
   return req('SetSceneItemTransform', { sceneName: c.scene, sceneItemId: c.id, sceneItemTransform: tf });
 }
+/* 拡大・縮小は「動かない1点」を中心に行う（カメラのズームと同じ動き。各辺が一方向にだけ動くのでブレない） */
 function lerpRegion(a, b, e){
   const w = a.w * Math.pow(b.w / a.w, e), h = a.h * Math.pow(b.h / a.h, e);
-  const cx = (a.x + a.w / 2) + ((b.x + b.w / 2) - (a.x + a.w / 2)) * e;
-  const cy = (a.y + a.h / 2) + ((b.y + b.h / 2) - (a.y + a.h / 2)) * e;
-  return { x: cx - w / 2, y: cy - h / 2, w, h };
+  if(Math.abs(a.w - b.w) < 1e-6){
+    return { x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e, w, h };
+  }
+  const px = (b.x * a.w - a.x * b.w) / (a.w - b.w), py = (b.y * a.h - a.y * b.h) / (a.h - b.h);
+  return { x: px - (px - a.x) * w / a.w, y: py - (py - a.y) * h / a.h, w, h };
 }
 let animRegion = null;                 // 表示中ソースのアニメ途中位置
 const animTok = {}, animPos = {};      // ソースごとのアニメ管理
@@ -530,7 +533,7 @@ function animate(from, to, dur, c){
       const r = lerpRegion(from, to, e);
       animPos[c.key] = r;
       if(item && origKey() === c.key) animRegion = r;
-      (c.all ? sendCrop(r, c) : sendTf(tfFor(r, c), c)).catch(() => {});
+      (c.all ? sendCrop(r, c, t >= 1) : sendTf(tfFor(r, c), c)).catch(() => {});
       if(t < 1) setTimeout(step, 16); else res(true);
     };
     step();
@@ -611,6 +614,14 @@ const allScene = () => { const st = LS.get(ALL_KEY, null); return st && st.scene
 function allItem(){ const sc = allScene(); return { all: true, sceneItemId: '__ALL__', sourceName: sc, scene: sc, label: '全体（配信画面）' }; }
 function allCtx(sc){ return { all: true, scene: sc, key: ALL_KEY, srcW: canvasW, srcH: canvasH }; }
 const gcd = (a, b) => b ? gcd(b, a % b) : a;
+/* アニメーション途中: 左右上下の各辺を連続値から個別に丸める（辺が前後に揺れず一方向に滑らかに動く）。
+ * 最終フレームだけ配信画面と完全に同じ比率の整数サイズに揃える。 */
+function cropSmooth(r){
+  const x0 = Math.max(0, r.x), y0 = Math.max(0, r.y);
+  const x1 = Math.min(canvasW, r.x + r.w), y1 = Math.min(canvasH, r.y + r.w * canvasH / canvasW);
+  const left = Math.round(x0), top = Math.round(y0);
+  return { relative: true, left, top, right: Math.max(0, canvasW - Math.round(x1)), bottom: Math.max(0, canvasH - Math.round(y1)) };
+}
 function cropFor(r){
   // 切り抜き幅・高さを配信画面と完全に同じ比率の整数にする（拡大しても比率は1ピクセルも崩れない）
   const g = gcd(canvasW, canvasH), uw = canvasW / g, uh = canvasH / g;
@@ -618,8 +629,8 @@ function cropFor(r){
   const left = Math.max(0, Math.min(canvasW - w, Math.round(r.x))), top = Math.max(0, Math.min(canvasH - h, Math.round(r.y)));
   return { relative: true, left, top, right: canvasW - w - left, bottom: canvasH - h - top };
 }
-function sendCrop(r, c){
-  return req('SetSourceFilterSettings', { sourceName: c.scene, filterName: F_CROP, filterSettings: cropFor(r), overlay: true });
+function sendCrop(r, c, final){
+  return req('SetSourceFilterSettings', { sourceName: c.scene, filterName: F_CROP, filterSettings: final ? cropFor(r) : cropSmooth(r), overlay: true });
 }
 async function filterNames(sc){
   try{ return (await req('GetSourceFilterList', { sourceName: sc })).filters.map(f => f.filterName); }catch(e){ return []; }
@@ -632,7 +643,9 @@ async function zoomAll(r){
   let counted = false;
   try{
     await updateSrcSize(); busyCount++; counted = true;
-    r = fitRegion(r);
+    // 目標を先に「完全な画面比率の整数サイズ」に確定させ、アニメーションはそこへ向かって動かす（最後に跳ねない）
+    const q = cropFor(fitRegion(r));
+    r = { x: q.left, y: q.top, w: canvasW - q.left - q.right, h: canvasH - q.top - q.bottom };
     let st = LS.get(ALL_KEY, null);
     const sc = st && st.scene ? st.scene : programScene;
     const c = allCtx(sc);
