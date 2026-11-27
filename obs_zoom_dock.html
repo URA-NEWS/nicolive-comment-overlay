@@ -230,7 +230,7 @@ async function onConnected(){
 }
 
 /* ---------- OBS側の変更をリアルタイムに反映 ---------- */
-let syncTimer = null, studioMode = false;
+let syncTimer = null, studioMode = false, programScene = '';
 function scheduleSync(){ clearTimeout(syncTimer); syncTimer = setTimeout(() => syncLists().catch(() => {}), 150); }
 async function syncLists(){
   if(!connected) return;
@@ -250,10 +250,14 @@ async function followScene(name){
 async function onObsEvent(type, d){
   try{
     switch(type){
-      case 'CurrentProgramSceneChanged': if(!studioMode) await followScene(d.sceneName); break;
+      case 'CurrentProgramSceneChanged':
+        await onProgramChanged(d.sceneName);
+        if(!studioMode) await followScene(d.sceneName);
+        break;
       case 'CurrentPreviewSceneChanged': if(studioMode) await followScene(d.sceneName); break;
       case 'StudioModeStateChanged': studioMode = !!d.studioModeEnabled; break;
       case 'SceneItemSelected': {
+        if(item && item.all) break;   // 「全体」を選んでいる間はOBS側のソース選択で切り替えない
         // OBSでソースを選択したら、ドックの拡大対象もそのソースに切り替える
         let it = itemList.find(i => i.scene === d.sceneName && i.sceneItemId === d.sceneItemId);
         if(!it && [...$('selScene').options].some(o => o.value === d.sceneName)){
@@ -278,6 +282,8 @@ async function onObsEvent(type, d){
 
 async function loadScenes(){
   const r = await req('GetSceneList');
+  programScene = r.currentProgramSceneName;
+  await cleanupStaleAll();
   const names = r.scenes.map(s => s.sceneName).reverse();
   const saved = LS.get('zoomdock.scene', '');
   const live = (studioMode && r.currentPreviewSceneName) || r.currentProgramSceneName;
@@ -304,10 +310,11 @@ async function listItems(){
     }
   }
   await walk(scene, false, 0, '');
+  out.unshift(allItem());
   return out;
 }
 let itemList = [];
-const optVal = i => i.sceneItemId + '@' + i.scene;
+const optVal = i => i.all ? '__ALL__' : i.sceneItemId + '@' + i.scene;
 async function loadItems(keepCurrent){
   itemList = await listItems();
   $('selItem').innerHTML = itemList.map(i => `<option value="${esc(optVal(i))}">${esc(i.label)}</option>`).join('');
@@ -320,7 +327,7 @@ async function loadItems(keepCurrent){
 }
 
 async function selectItem(it){
-  item = { sceneItemId: it.sceneItemId, sourceName: it.sourceName, scene: it.scene || scene };
+  item = it.all ? allItem() : { sceneItemId: it.sceneItemId, sourceName: it.sourceName, scene: it.scene || scene };
   LS.set('zoomdock.item:' + scene, it.label || it.sourceName);
   sel = null;
   const st = LS.get(origKey(), null);
@@ -332,6 +339,12 @@ async function selectItem(it){
 
 /* ---------- プレビュー ---------- */
 async function updateSrcSize(){
+  if(item && item.all){
+    item.sourceName = item.scene = allScene();
+    srcW = canvasW; srcH = canvasH; curTf = null;
+    base = { box: { x: 0, y: 0, w: canvasW, h: canvasH }, region: { x: 0, y: 0, w: canvasW, h: canvasH }, bounded: false };
+    return null;
+  }
   const t = (await req('GetSceneItemTransform', { sceneName: item.scene, sceneItemId: item.sceneItemId })).sceneItemTransform;
   srcW = t.sourceWidth; srcH = t.sourceHeight;
   let st = item ? LS.get(origKey(), null) : null;
@@ -413,9 +426,9 @@ function draw(){
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, rect.width, rect.height);
   if(!srcW) return;
-  const k = rect.width / srcW;
-  const toPx = r => [r.x * k, r.y * k, r.w * k, r.h * k];
-  if(liveRegion){
+  const V = viewRegion(), k = rect.width / V.w;
+  const toPx = r => [(r.x - V.x) * k, (r.y - V.y) * k, r.w * k, r.h * k];
+  if(liveRegion && !(item && item.all)){
     ctx.setLineDash([5, 4]); ctx.strokeStyle = '#ff5a5a'; ctx.lineWidth = 2;
     ctx.strokeRect(...toPx(liveRegion)); ctx.setLineDash([]);
   }
@@ -445,9 +458,14 @@ function fitRegion(r){
 }
 const fullRegion = () => base ? { ...base.region } : { x: 0, y: 0, w: srcW, h: srcH };
 
+/* プレビューに映っている範囲（全体モードの拡大中は、拡大後の映像が映る） */
+function viewRegion(){
+  if(item && item.all){ const r = animPos[ALL_KEY] || liveRegion; if(r) return r; }
+  return { x: 0, y: 0, w: srcW, h: srcH };
+}
 function evToSrc(ev){
-  const rect = $('pvCv').getBoundingClientRect();
-  return { x: (ev.clientX - rect.left) / rect.width * srcW, y: (ev.clientY - rect.top) / rect.height * srcH, px: ev.clientX, py: ev.clientY };
+  const rect = $('pvCv').getBoundingClientRect(), V = viewRegion();
+  return { x: V.x + (ev.clientX - rect.left) / rect.width * V.w, y: V.y + (ev.clientY - rect.top) / rect.height * V.h, px: ev.clientX, py: ev.clientY };
 }
 $('pvCv').addEventListener('mousedown', ev => { if(!srcW) return; dragging = evToSrc(ev); });
 window.addEventListener('mousemove', ev => {
@@ -462,7 +480,7 @@ window.addEventListener('mouseup', ev => {
   const p = evToSrc(ev);
   const moved = Math.hypot(p.px - dragging.px, p.py - dragging.py);
   if(moved < 5){ // クリック = その位置を中心に2倍
-    const R = fullRegion(); sel = fitRegion({ x: p.x - R.w / 4, y: p.y - R.h / 4, w: R.w / 2, h: R.h / 2 });
+    const R = (item && item.all) ? viewRegion() : fullRegion(); sel = fitRegion({ x: p.x - R.w / 4, y: p.y - R.h / 4, w: R.w / 2, h: R.h / 2 });
   }
   dragging = null; draw();
   if($('autoZoom').checked && sel) zoomTo(sel);
@@ -470,7 +488,7 @@ window.addEventListener('mouseup', ev => {
 
 /* ---------- 拡大・復帰 ---------- */
 const homeKey = k => k.replace('zoomdock.orig:', 'zoomdock.home:');
-const origKey = () => `zoomdock.orig:${item ? item.scene : scene}:${item ? item.sceneItemId : ''}`;
+const origKey = () => (item && item.all) ? ALL_KEY : `zoomdock.orig:${item ? item.scene : scene}:${item ? item.sceneItemId : ''}`;
 
 /* 書き込み対象は操作開始時点のソースに固定する（途中でソースを切り替えても別ソースに書き込まない） */
 function makeCtx(){ const st = LS.get(origKey(), null); return { scene: item.scene, id: item.sceneItemId, key: origKey(), srcW, srcH, base, orig: st && st.tf ? st.tf : curTf }; }
@@ -512,7 +530,7 @@ function animate(from, to, dur, c){
       const r = lerpRegion(from, to, e);
       animPos[c.key] = r;
       if(item && origKey() === c.key) animRegion = r;
-      sendTf(tfFor(r, c), c).catch(() => {});
+      (c.all ? sendCrop(r, c) : sendTf(tfFor(r, c), c)).catch(() => {});
       if(t < 1) setTimeout(step, 16); else res(true);
     };
     step();
@@ -521,6 +539,7 @@ function animate(from, to, dur, c){
 
 async function zoomTo(r){
   if(!item || !connected){ showErr('OBSに未接続です'); return; }
+  if(item.all) return zoomAll(r);
   let counted = false;
   try{
     await updateSrcSize();
@@ -554,6 +573,7 @@ function cleanTf(t){
 }
 async function resetZoom(){
   if(!item || !connected){ showErr('OBSに未接続です'); return; }
+  if(item.all) return resetAll();
   let counted = false;
   try{
     await updateSrcSize();
@@ -582,10 +602,103 @@ async function resetZoom(){
   }catch(e){ showErr('復帰失敗: ' + e.message); }
   finally{ if(counted) busyCount--; }
 }
+/* ---------- 全体（配信画面）モード ----------
+ * ソースもシーンも増やさず、どのソースの配置にも触れない。
+ * 配信中のシーン自体に「切り抜き」と「拡大縮小」のフィルタを一時的に付けて拡大し、元に戻すでフィルタを外す。 */
+const ALL_KEY = 'zoomdock.orig:__ALL__';
+const F_CROP = 'ZOOMDOCK_CROP', F_SCALE = 'ZOOMDOCK_SCALE';
+const allScene = () => { const st = LS.get(ALL_KEY, null); return st && st.scene ? st.scene : programScene; };
+function allItem(){ const sc = allScene(); return { all: true, sceneItemId: '__ALL__', sourceName: sc, scene: sc, label: '全体（配信画面）' }; }
+function allCtx(sc){ return { all: true, scene: sc, key: ALL_KEY, srcW: canvasW, srcH: canvasH }; }
+const gcd = (a, b) => b ? gcd(b, a % b) : a;
+function cropFor(r){
+  // 切り抜き幅・高さを配信画面と完全に同じ比率の整数にする（拡大しても比率は1ピクセルも崩れない）
+  const g = gcd(canvasW, canvasH), uw = canvasW / g, uh = canvasH / g;
+  const k = Math.max(1, Math.min(g, Math.round(r.w / uw))), w = k * uw, h = k * uh;
+  const left = Math.max(0, Math.min(canvasW - w, Math.round(r.x))), top = Math.max(0, Math.min(canvasH - h, Math.round(r.y)));
+  return { relative: true, left, top, right: canvasW - w - left, bottom: canvasH - h - top };
+}
+function sendCrop(r, c){
+  return req('SetSourceFilterSettings', { sourceName: c.scene, filterName: F_CROP, filterSettings: cropFor(r), overlay: true });
+}
+async function filterNames(sc){
+  try{ return (await req('GetSourceFilterList', { sourceName: sc })).filters.map(f => f.filterName); }catch(e){ return []; }
+}
+async function removeAllFilters(sc){
+  const names = await filterNames(sc);
+  for(const n of [F_SCALE, F_CROP]) if(names.includes(n)){ try{ await req('RemoveSourceFilter', { sourceName: sc, filterName: n }); }catch(e){} }
+}
+async function zoomAll(r){
+  let counted = false;
+  try{
+    await updateSrcSize(); busyCount++; counted = true;
+    r = fitRegion(r);
+    let st = LS.get(ALL_KEY, null);
+    const sc = st && st.scene ? st.scene : programScene;
+    const c = allCtx(sc);
+    const names = await filterNames(sc);
+    if(!names.includes(F_CROP)){
+      await req('CreateSourceFilter', { sourceName: sc, filterName: F_CROP, filterKind: 'crop_filter', filterSettings: cropFor({ x: 0, y: 0, w: canvasW, h: canvasH }) });
+    }
+    if(!names.includes(F_SCALE)){
+      await req('CreateSourceFilter', { sourceName: sc, filterName: F_SCALE, filterKind: 'scale_filter', filterSettings: { resolution: canvasW + 'x' + canvasH, sampling: 'lanczos' } });
+    }
+    if(!st){ st = { v: 2, all: true, scene: sc, region: null }; LS.set(ALL_KEY, st); }
+    const from = animPos[ALL_KEY] || st.region || { x: 0, y: 0, w: canvasW, h: canvasH };
+    const done = await animate(from, r, +$('speed').value, c);
+    if(!done) return;
+    st.region = r; LS.set(ALL_KEY, st);
+    if(item && item.all){ liveRegion = r; sel = null; updateBadge(); draw(); }
+    showErr('');
+  }catch(e){ showErr('拡大失敗: ' + e.message); }
+  finally{ if(counted) busyCount--; }
+}
+async function resetAll(){
+  let counted = false;
+  try{
+    busyCount++; counted = true;
+    const st = LS.get(ALL_KEY, null);
+    const sc = st && st.scene ? st.scene : programScene;
+    const names = await filterNames(sc);
+    if(!st && !names.includes(F_CROP) && !names.includes(F_SCALE)){ showErr('拡大されていません'); return; }
+    const from = animPos[ALL_KEY] || (st && st.region);
+    if(from && names.includes(F_CROP)){ const done = await animate(from, { x: 0, y: 0, w: canvasW, h: canvasH }, +$('speed').value, allCtx(sc)); if(!done) return; }
+    await removeAllFilters(sc);
+    LS.del(ALL_KEY); delete animPos[ALL_KEY];
+    if(item && item.all){ liveRegion = null; animRegion = null; sel = null; item = allItem(); updateBadge(); draw(); }
+    showErr('');
+  }catch(e){ showErr('復帰失敗: ' + e.message); }
+  finally{ if(counted) busyCount--; }
+}
+/* 拡大中に配信シーンが切り替わったら、前のシーンのフィルタを自動で外す（戻った時に拡大が残らないように） */
+async function onProgramChanged(name){
+  programScene = name;
+  const st = LS.get(ALL_KEY, null);
+  if(st && st.scene && st.scene !== name){
+    animTok[ALL_KEY] = (animTok[ALL_KEY] || 0) + 1;
+    await removeAllFilters(st.scene);
+    LS.del(ALL_KEY); delete animPos[ALL_KEY];
+    if(item && item.all){ liveRegion = null; animRegion = null; sel = null; updateBadge(); }
+  }
+  if(item && item.all){ item = allItem(); draw(); }
+}
+/* 起動時: 拡大記録が無いのにフィルタが残っているシーンがあれば外す */
+async function cleanupStaleAll(){
+  const st = LS.get(ALL_KEY, null);
+  try{
+    const r = await req('GetSceneList');
+    for(const s of r.scenes){
+      if(st && st.scene === s.sceneName) continue;
+      const names = await filterNames(s.sceneName);
+      if(names.includes(F_CROP) || names.includes(F_SCALE)) await removeAllFilters(s.sceneName);
+    }
+  }catch(e){}
+}
+
 function updateBadge(){ $('zoomBadge').classList.toggle('hide', !liveRegion); }
 
 /* ---------- プリセット ---------- */
-const presetKey = () => 'zoomdock.presets:' + (item ? item.sourceName : '');
+const presetKey = () => 'zoomdock.presets:' + (item ? (item.all ? '__ALL__' : item.sourceName) : '');
 function renderPresets(){
   const list = LS.get(presetKey(), []);
   $('presets').innerHTML = list.length ? list.map((p, i) =>
